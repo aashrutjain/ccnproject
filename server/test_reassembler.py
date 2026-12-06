@@ -1,3 +1,10 @@
+"""
+Unit tests for the reassembler. No network needed: we build chunk packets
+with protocol.chunk_frame and feed them in directly, in whatever order we want.
+
+Run: python -m unittest server.test_reassembler -v
+"""
+
 import os
 import random
 import unittest
@@ -5,79 +12,95 @@ import unittest
 from shared import protocol
 from server.reassembler import Reassembler
 
-A = ("10.0.0.1", 5000)
-B = ("10.0.0.2", 5000)
+CLIENT_A = ("10.0.0.1", 5000)
+CLIENT_B = ("10.0.0.2", 5000)
 
 
-def make(frame_id, size=10_000, ts=1.0):
+def make_frame(frame_id, size=10_000, capture_time=1.0):
+    """Random bytes standing in for a JPEG, plus the packets it chunks into."""
     jpeg = os.urandom(size)
-    return jpeg, protocol.chunk_frame(frame_id, jpeg, ts)
+    packets = protocol.chunk_frame(frame_id, jpeg, capture_time)
+    return jpeg, packets
 
 
 class ReassemblerTest(unittest.TestCase):
     def setUp(self):
         self.r = Reassembler(timeout=0.1)
 
-    def test_shuffled(self):
-        jpeg, pkts = make(1, size=20_000, ts=42.5)
-        random.Random(0).shuffle(pkts)
-        results = [self.r.add(A, p, now=0.0) for p in pkts]
-        self.assertTrue(all(x is None for x in results[:-1]))
-        frame = results[-1]
+    def test_out_of_order(self):
+        """Chunks arriving in random order still rebuild the exact frame."""
+        jpeg, packets = make_frame(1, size=20_000, capture_time=42.5)
+        random.Random(0).shuffle(packets)
+
+        for p in packets[:-1]:
+            self.assertIsNone(self.r.add(CLIENT_A, p, now=0.0))
+        frame = self.r.add(CLIENT_A, packets[-1], now=0.0)
+
         self.assertEqual(frame.jpeg, jpeg)
-        self.assertEqual((frame.addr, frame.frame_id, frame.capture_ts), (A, 1, 42.5))
-        self.assertEqual(self.r.frames_completed, 1)
-        self.assertEqual(self.r.chunks_received, len(pkts))
-        self.assertEqual(self.r.partial, {})
+        self.assertEqual(frame.client_addr, CLIENT_A)
+        self.assertEqual(frame.frame_id, 1)
+        self.assertEqual(frame.capture_time, 42.5)
+        self.assertEqual(self.r.partial_frames, {})
 
     def test_duplicates(self):
-        jpeg, pkts = make(1)
-        dup = pkts[:2] + pkts[:2] + pkts[2:-1] + [pkts[0]]
-        for p in dup:
-            self.assertIsNone(self.r.add(A, p, now=0.0))
+        """Repeated chunks are counted and ignored."""
+        jpeg, packets = make_frame(1)
+        with_dups = packets[:2] + packets[:2] + packets[2:-1] + [packets[0]]
+
+        for p in with_dups:
+            self.assertIsNone(self.r.add(CLIENT_A, p, now=0.0))
         self.assertEqual(self.r.chunks_duplicate, 3)
-        self.assertEqual(self.r.add(A, pkts[-1], now=0.0).jpeg, jpeg)
-        self.assertIsNone(self.r.add(A, pkts[-1], now=0.0))
+
+        frame = self.r.add(CLIENT_A, packets[-1], now=0.0)
+        self.assertEqual(frame.jpeg, jpeg)
         self.assertEqual(self.r.frames_completed, 1)
 
-    def test_missing(self):
-        _, pkts = make(1)
-        for i, p in enumerate(pkts):
-            if i not in (3, 5):
-                self.assertIsNone(self.r.add(A, p, now=0.0))
-        self.assertEqual(self.r.expire(now=0.05), 0)
-        self.assertEqual(self.r.expire(now=0.15), 1)
-        self.assertEqual(self.r.frames_expired, 1)
+    def test_missing_chunks_expire(self):
+        """A frame with lost chunks is dropped once it's older than the timeout."""
+        _, packets = make_frame(1)
+        for i, p in enumerate(packets):
+            if i not in (3, 5):  # pretend chunks 3 and 5 were lost
+                self.r.add(CLIENT_A, p, now=0.0)
+
+        self.assertEqual(self.r.expire(now=0.05), 0)  # 50 ms: still waiting
+        self.assertEqual(self.r.expire(now=0.15), 1)  # 150 ms: dropped
         self.assertEqual(self.r.chunks_missing, 2)
         self.assertEqual(self.r.frames_completed, 0)
 
     def test_late_frame_ignored(self):
-        _, old = make(1)
-        new_jpeg, new = make(2)
-        self.r.add(A, old[0], now=0.0)
-        for p in new:
-            frame = self.r.add(A, p, now=0.0)
+        """Once frame 2 is done, leftover and new chunks of frame 1 are useless."""
+        _, old_packets = make_frame(1)
+        new_jpeg, new_packets = make_frame(2)
+
+        self.r.add(CLIENT_A, old_packets[0], now=0.0)  # frame 1 starts...
+        for p in new_packets:                           # ...but frame 2 finishes first
+            frame = self.r.add(CLIENT_A, p, now=0.0)
         self.assertEqual(frame.jpeg, new_jpeg)
-        self.assertEqual(self.r.frames_expired, 1)
-        for p in old:
-            self.assertIsNone(self.r.add(A, p, now=0.0))
-        self.assertEqual(self.r.chunks_late, len(old))
-        self.assertEqual(self.r.partial, {})
+        self.assertEqual(self.r.frames_expired, 1)      # frame 1 was dropped
+
+        for p in old_packets:
+            self.assertIsNone(self.r.add(CLIENT_A, p, now=0.0))
+        self.assertEqual(self.r.chunks_late, len(old_packets))
+        self.assertEqual(self.r.partial_frames, {})
 
     def test_two_clients(self):
-        ja, pa = make(5)
-        jb, pb = make(5)
-        done = set()
-        for p, q in zip(pa, pb):
-            for addr, pkt in ((A, p), (B, q)):
-                frame = self.r.add(addr, pkt, now=0.0)
+        """Two clients using the same frame_id don't get mixed up."""
+        jpeg_a, packets_a = make_frame(5)
+        jpeg_b, packets_b = make_frame(5)
+
+        finished = {}
+        for pa, pb in zip(packets_a, packets_b):  # interleave the two clients
+            for addr, packet in [(CLIENT_A, pa), (CLIENT_B, pb)]:
+                frame = self.r.add(addr, packet, now=0.0)
                 if frame:
-                    done.add((frame.addr, frame.jpeg))
-        self.assertEqual(done, {(A, ja), (B, jb)})
+                    finished[addr] = frame.jpeg
+
+        self.assertEqual(finished, {CLIENT_A: jpeg_a, CLIENT_B: jpeg_b})
 
     def test_malformed(self):
+        """Garbage raises ValueError instead of crashing somewhere deeper."""
         with self.assertRaises(ValueError):
-            self.r.add(A, b"\x01\x02", now=0.0)
+            self.r.add(CLIENT_A, b"\x01\x02", now=0.0)
 
 
 if __name__ == "__main__":

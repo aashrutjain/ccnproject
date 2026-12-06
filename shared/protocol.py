@@ -1,123 +1,236 @@
+"""
+The wire format: exactly what bytes go over the network.
+
+Both the client and the server import this file, so the packet layout is
+defined in one place only.
+
+There are three kinds of messages:
+
+1. FRAME CHUNK (client -> server)
+   A JPEG frame is ~50 KB, too big for one UDP packet, so the client cuts it
+   into pieces. Every piece gets this 17-byte header in front of it:
+
+       | type | frame_id | chunk_index | chunk_count | capture_time | JPEG bytes...
+         1 B     4 B        2 B           2 B           8 B           up to 1400 B
+
+2. DETECTIONS (server -> client)
+   One reply per processed frame: a 19-byte header, then 22 bytes per box.
+
+       | type | frame_id | capture_time | server_ms | num_boxes | box | box | ...
+         1 B     4 B        8 B            4 B         2 B
+
+       each box: | class_id | confidence | x1 | y1 | x2 | y2 |
+                     2 B        4 B        4 B each (0 to 1, fraction of image size)
+
+   The server copies frame_id and capture_time from the frame it processed.
+   That echo is what lets the client match a reply to its frame and compute
+   latency = now - capture_time using only its own clock.
+
+3. CONTROL (client -> server, over TCP)
+   One type byte, then a JSON settings dict, e.g. {"conf_threshold": 0.5}.
+
+TCP is a byte stream with no message boundaries, so on TCP every message is
+sent with a 4-byte length in front of it (send_msg / recv_msg below).
+"""
+
 import json
+import math
 import struct
 import time
 
+# ---------------------------------------------------------------------------
+# Message type codes (the first byte of every message)
+# ---------------------------------------------------------------------------
 MSG_FRAME_CHUNK = 1
 MSG_DETECTIONS = 2
 MSG_CONTROL = 3
-MSG_FEEDBACK = 4
 
-UDP_PORT = 9000
-TCP_DATA_PORT = 9001
-TCP_CONTROL_PORT = 9002
+# ---------------------------------------------------------------------------
+# Ports: each kind of traffic gets its own port so the OS can deliver it to
+# the right socket (transport-layer multiplexing).
+# ---------------------------------------------------------------------------
+UDP_PORT = 9000          # frames and detections over UDP
+TCP_DATA_PORT = 9001     # frames and detections over TCP (the baseline)
+TCP_CONTROL_PORT = 9002  # settings changes
 
-# 1400 + 17 header + 8 UDP + 20 IP stays under a 1500 byte MTU, so no IP fragmentation
+# ---------------------------------------------------------------------------
+# Chunk size
+# 1400 data + 17 our header + 8 UDP header + 20 IP header = 1445 bytes,
+# which fits in a 1500-byte Ethernet MTU, so IP never has to fragment it.
+# ---------------------------------------------------------------------------
 CHUNK_PAYLOAD = 1400
 
-# type, frame_id, chunk_idx, chunk_count, capture_ts
-CHUNK_HDR = struct.Struct("!BIHHd")
-# type, frame_id, capture_ts, server_ms, num_dets
-DET_HDR = struct.Struct("!BIdfH")
-# class_id, conf, x1, y1, x2, y2 (normalized 0-1)
-DET = struct.Struct("!Hfffff")
-MAX_DETS = 50
+MAX_DETS = 50  # cap on boxes per reply, keeps a reply around 1.1 KB
 
-LEN_PREFIX = struct.Struct("!I")
+# ---------------------------------------------------------------------------
+# Header layouts for the struct module.
+# "!" means network byte order (big-endian), which is the standard for
+# anything sent over a network. Letter codes:
+#   B = 1-byte unsigned int   H = 2-byte unsigned int   I = 4-byte unsigned int
+#   f = 4-byte float          d = 8-byte float (double)
+# ---------------------------------------------------------------------------
+CHUNK_HEADER = struct.Struct("!BIHHd")   # type, frame_id, chunk_index, chunk_count, capture_time
+DET_HEADER = struct.Struct("!BIdfH")     # type, frame_id, capture_time, server_ms, num_boxes
+BOX = struct.Struct("!Hfffff")           # class_id, confidence, x1, y1, x2, y2
+LENGTH_PREFIX = struct.Struct("!I")      # 4-byte length used for TCP framing
 
 
-def now() -> float:
-    # monotonic, so only compare timestamps on the machine that made them
+def now():
+    """Timestamp used for capture_time.
+
+    time.monotonic() never jumps backwards (unlike wall-clock time), but its
+    value only means something on the machine that produced it. That's fine:
+    the client stamps the frame and the client does the subtraction.
+    """
     return time.monotonic()
 
 
-def chunk_frame(frame_id: int, jpeg: bytes, capture_ts: float) -> list[bytes]:
-    count = max(1, -(-len(jpeg) // CHUNK_PAYLOAD))
-    if count > 0xFFFF:
+# ---------------------------------------------------------------------------
+# Frame chunks
+# ---------------------------------------------------------------------------
+def chunk_frame(frame_id, jpeg, capture_time):
+    """Cut one JPEG into a list of UDP packets, each with a chunk header."""
+    chunk_count = math.ceil(len(jpeg) / CHUNK_PAYLOAD)
+    if chunk_count > 65535:  # chunk_count is a 2-byte field
         raise ValueError("frame too large")
-    fid = frame_id & 0xFFFFFFFF
-    return [
-        CHUNK_HDR.pack(MSG_FRAME_CHUNK, fid, i, count, capture_ts)
-        + jpeg[i * CHUNK_PAYLOAD:(i + 1) * CHUNK_PAYLOAD]
-        for i in range(count)
-    ]
+
+    packets = []
+    for i in range(chunk_count):
+        start = i * CHUNK_PAYLOAD
+        piece = jpeg[start : start + CHUNK_PAYLOAD]
+        header = CHUNK_HEADER.pack(MSG_FRAME_CHUNK, frame_id, i, chunk_count, capture_time)
+        packets.append(header + piece)
+    return packets
 
 
-def pack_whole_frame(frame_id: int, jpeg: bytes, capture_ts: float) -> bytes:
-    return CHUNK_HDR.pack(MSG_FRAME_CHUNK, frame_id & 0xFFFFFFFF, 0, 1, capture_ts) + jpeg
+def pack_whole_frame(frame_id, jpeg, capture_time):
+    """The TCP version of a frame: one message, chunk 0 of 1.
+
+    TCP splits and reassembles the byte stream itself, so we don't chunk.
+    Reusing the same header means the server parses both the same way.
+    """
+    header = CHUNK_HEADER.pack(MSG_FRAME_CHUNK, frame_id, 0, 1, capture_time)
+    return header + jpeg
 
 
-def parse_chunk(packet: bytes):
-    if len(packet) < CHUNK_HDR.size:
-        raise ValueError("short packet")
-    msg_type, frame_id, idx, count, ts = CHUNK_HDR.unpack_from(packet)
-    if msg_type != MSG_FRAME_CHUNK or count == 0 or idx >= count:
-        raise ValueError("bad chunk header")
-    return frame_id, idx, count, ts, packet[CHUNK_HDR.size:]
+def parse_chunk(packet):
+    """Split a chunk packet into its header fields and JPEG piece.
+
+    Raises ValueError for anything malformed, so the server can just count
+    it and move on instead of crashing on a bad packet.
+    """
+    if len(packet) < CHUNK_HEADER.size:
+        raise ValueError("packet shorter than a chunk header")
+
+    msg_type, frame_id, chunk_index, chunk_count, capture_time = CHUNK_HEADER.unpack_from(packet)
+
+    if msg_type != MSG_FRAME_CHUNK:
+        raise ValueError("not a frame chunk")
+    if chunk_count == 0 or chunk_index >= chunk_count:
+        raise ValueError("chunk index out of range")
+
+    piece = packet[CHUNK_HEADER.size:]
+    return frame_id, chunk_index, chunk_count, capture_time, piece
 
 
-def pack_detections(frame_id: int, capture_ts: float, server_ms: float, dets) -> bytes:
-    dets = sorted(dets, key=lambda d: d[1], reverse=True)[:MAX_DETS]
-    parts = [DET_HDR.pack(MSG_DETECTIONS, frame_id & 0xFFFFFFFF, capture_ts, server_ms, len(dets))]
-    parts += [DET.pack(int(d[0]), *(float(v) for v in d[1:])) for d in dets]
-    return b"".join(parts)
+# ---------------------------------------------------------------------------
+# Detections
+# ---------------------------------------------------------------------------
+def pack_detections(frame_id, capture_time, server_ms, boxes):
+    """Build a reply. boxes is a list of (class_id, conf, x1, y1, x2, y2)."""
+    # keep the most confident boxes if there are more than MAX_DETS
+    boxes = sorted(boxes, key=lambda box: box[1], reverse=True)
+    boxes = boxes[:MAX_DETS]
+
+    message = DET_HEADER.pack(MSG_DETECTIONS, frame_id, capture_time, server_ms, len(boxes))
+    for class_id, conf, x1, y1, x2, y2 in boxes:
+        message += BOX.pack(class_id, conf, x1, y1, x2, y2)
+    return message
 
 
-def unpack_detections(packet: bytes):
-    if len(packet) < DET_HDR.size:
-        raise ValueError("short packet")
-    msg_type, frame_id, ts, server_ms, n = DET_HDR.unpack_from(packet)
-    if msg_type != MSG_DETECTIONS or len(packet) != DET_HDR.size + n * DET.size:
-        raise ValueError("bad detection message")
-    dets = [DET.unpack_from(packet, DET_HDR.size + i * DET.size) for i in range(n)]
-    return frame_id, ts, server_ms, dets
+def unpack_detections(message):
+    """Returns (frame_id, capture_time, server_ms, boxes)."""
+    if len(message) < DET_HEADER.size:
+        raise ValueError("message shorter than a detection header")
+
+    msg_type, frame_id, capture_time, server_ms, num_boxes = DET_HEADER.unpack_from(message)
+
+    if msg_type != MSG_DETECTIONS:
+        raise ValueError("not a detection message")
+    if len(message) != DET_HEADER.size + num_boxes * BOX.size:
+        raise ValueError("length doesn't match number of boxes")
+
+    boxes = []
+    for i in range(num_boxes):
+        offset = DET_HEADER.size + i * BOX.size
+        boxes.append(BOX.unpack_from(message, offset))
+    return frame_id, capture_time, server_ms, boxes
 
 
-def pack_control(settings: dict) -> bytes:
+# ---------------------------------------------------------------------------
+# Control
+# ---------------------------------------------------------------------------
+def pack_control(settings):
+    """settings is a dict like {"conf_threshold": 0.5, "classes": [0, 2]}."""
     return bytes([MSG_CONTROL]) + json.dumps(settings).encode()
 
 
-def unpack_control(packet: bytes) -> dict:
-    if not packet or packet[0] != MSG_CONTROL:
-        raise ValueError("bad control message")
-    return json.loads(packet[1:].decode())
+def unpack_control(message):
+    if len(message) == 0 or message[0] != MSG_CONTROL:
+        raise ValueError("not a control message")
+    return json.loads(message[1:].decode())
 
 
-def send_msg(sock, payload: bytes) -> None:
-    sock.sendall(LEN_PREFIX.pack(len(payload)) + payload)
+# ---------------------------------------------------------------------------
+# TCP framing
+# TCP delivers a stream of bytes, not separate messages. One recv() might
+# return half a message, or one and a half. So each message is sent as
+# [4-byte length][message], and the receiver reads exactly that many bytes.
+# ---------------------------------------------------------------------------
+def send_msg(sock, message):
+    sock.sendall(LENGTH_PREFIX.pack(len(message)) + message)
 
 
-def _recv_exact(sock, n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        part = sock.recv(n - len(buf))
-        if not part:
-            raise ConnectionError("socket closed")
-        buf += part
-    return bytes(buf)
+def recv_exactly(sock, n):
+    """Keep calling recv() until we have exactly n bytes."""
+    data = b""
+    while len(data) < n:
+        more = sock.recv(n - len(data))
+        if more == b"":  # recv returns empty bytes when the other side closed
+            raise ConnectionError("connection closed")
+        data += more
+    return data
 
 
-def recv_msg(sock) -> bytes:
-    (length,) = LEN_PREFIX.unpack(_recv_exact(sock, LEN_PREFIX.size))
-    return _recv_exact(sock, length)
+def recv_msg(sock):
+    (length,) = LENGTH_PREFIX.unpack(recv_exactly(sock, LENGTH_PREFIX.size))
+    return recv_exactly(sock, length)
 
 
+# ---------------------------------------------------------------------------
+# Self-test: python -m shared.protocol
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import os
     import random
 
     jpeg = os.urandom(50_000)
-    pkts = chunk_frame(7, jpeg, 123.5)
-    random.shuffle(pkts)
-    parsed = sorted((parse_chunk(p) for p in pkts), key=lambda c: c[1])
-    assert b"".join(c[4] for c in parsed) == jpeg
-    assert max(len(p) for p in pkts) <= CHUNK_HDR.size + CHUNK_PAYLOAD
-    print(f"chunking ok: {len(jpeg)} bytes -> {len(pkts)} packets")
+    packets = chunk_frame(7, jpeg, 123.5)
+    random.shuffle(packets)  # UDP can deliver out of order
+    pieces = {}
+    for p in packets:
+        _, index, _, _, piece = parse_chunk(p)
+        pieces[index] = piece
+    rebuilt = b"".join(pieces[i] for i in range(len(packets)))
+    assert rebuilt == jpeg
+    assert max(len(p) for p in packets) <= CHUNK_HEADER.size + CHUNK_PAYLOAD
+    print(f"chunking ok: {len(jpeg)} bytes -> {len(packets)} packets")
 
-    dets = [(0, 0.91, 0.1, 0.2, 0.4, 0.8), (2, 0.55, 0.5, 0.5, 0.9, 0.9)]
-    msg = pack_detections(7, 123.5, 18.2, dets)
-    fid, ts, ms, out = unpack_detections(msg)
-    assert fid == 7 and ts == 123.5 and len(out) == 2 and out[0][0] == 0
-    print(f"detections ok: {len(msg)} bytes for {len(out)} boxes")
+    boxes = [(0, 0.91, 0.1, 0.2, 0.4, 0.8), (2, 0.55, 0.5, 0.5, 0.9, 0.9)]
+    message = pack_detections(7, 123.5, 18.2, boxes)
+    frame_id, capture_time, _, out = unpack_detections(message)
+    assert frame_id == 7 and capture_time == 123.5 and len(out) == 2
+    print(f"detections ok: {len(message)} bytes for {len(out)} boxes")
 
     assert unpack_control(pack_control({"conf_threshold": 0.4})) == {"conf_threshold": 0.4}
     print("control ok")

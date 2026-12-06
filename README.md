@@ -13,6 +13,22 @@ pip install -r requirements.txt
 python -m shared.protocol   # self-test
 ```
 
+## Running
+```bash
+python -m server.main                                    # start the server
+python -m tools.test_sender --video sample.mp4           # stream over UDP
+python -m tools.test_sender --video sample.mp4 --transport tcp
+python -m tools.send_control --conf 0.6                  # change settings live
+python -m unittest server.test_reassembler -v            # unit tests
+```
+
+## Experiments (Linux, needs sudo for tc/netem)
+```bash
+python -m server.main                                    # terminal 1
+sudo PYTHON=$(which python) ./experiments/run_experiments.sh sample.mp4   # terminal 2
+python experiments/plot_results.py
+```
+
 ## Structure
 - `shared/` packet format used by both sides
 - `server/` UDP/TCP server, frame reassembly, YOLOv8 inference (Aashrut)
