@@ -8,6 +8,7 @@ import cv2
 from PySide6 import QtCore, QtGui, QtWidgets as Qt
 import pyqtgraph as pg
 
+from client.coco_classes import class_name
 from client.stream import Stream, set_confidence
 from shared import protocol
 
@@ -21,7 +22,7 @@ def draw_boxes(image, boxes):
         right, bottom = int(x2 * (width - 1)), int(y2 * (height - 1))
         color = (90, 240, 110)
         cv2.rectangle(image, (left, top), (right, bottom), color, 2)
-        cv2.putText(image, f"{class_id} {confidence:.2f}", (left, max(14, top - 5)),
+        cv2.putText(image, f"{class_name(int(class_id))} {confidence:.2f}", (left, max(14, top - 5)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
     return image
 
@@ -223,7 +224,7 @@ def main():
     parser.add_argument("--transport", choices=["udp", "tcp"], default="udp")
     parser.add_argument("--fps", type=int, default=15)
     parser.add_argument("--quality", type=int, default=80, help="JPEG quality (1-100)")
-    parser.add_argument("--csv", default="client_frames.csv", help="append per-frame data here")
+    parser.add_argument("--csv", default="experiments/results/client_frames.csv", help="append per-frame data here")
     parser.add_argument("--loss", type=float, default=0, help="packet-loss label for the CSV")
     args = parser.parse_args()
     if not 1 <= args.fps <= 60 or not 1 <= args.quality <= 100 or not 0 <= args.loss <= 100:

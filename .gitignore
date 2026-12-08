@@ -7,3 +7,6 @@ venv/
 *.avi
 .DS_Store
 .claude/settings.local.json
+
+# stray CSVs in the repo root (experiment results go in experiments/results/)
+/*.csv

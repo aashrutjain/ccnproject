@@ -22,6 +22,11 @@ python -m tools.send_control --conf 0.6                  # change settings live
 python -m unittest server.test_reassembler -v            # unit tests
 ```
 
+## Two clients
+- `client.main` is the live GUI (webcam video, boxes, latency graphs). Used for the demo.
+- `tools.test_sender` is a headless, scriptable client. `run_experiments.sh` uses it to
+  produce the numbers in the report, since every run has to be identical and automatic.
+
 ## Experiments (Linux, needs sudo for tc/netem)
 ```bash
 python -m server.main                                    # terminal 1
