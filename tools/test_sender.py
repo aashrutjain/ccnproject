@@ -157,13 +157,14 @@ def main():
           + (f", {packets_sent} UDP packets" if args.transport == "udp" else "")
           + f"), got {replies} replies")
 
-    if not rtts:
-        return
-    mean = statistics.mean(rtts)
-    median = statistics.median(rtts)
-    p95 = percentile(rtts, 95)
-    print(f"rtt ms: mean {mean:.1f}  median {median:.1f}  p95 {p95:.1f}  "
-          f"min {rtts[0]:.1f}  max {rtts[-1]:.1f}")
+    latency = ["", "", ""]  # blank when nothing came back
+    if rtts:
+        mean = statistics.mean(rtts)
+        median = statistics.median(rtts)
+        p95 = percentile(rtts, 95)
+        print(f"rtt ms: mean {mean:.1f}  median {median:.1f}  p95 {p95:.1f}  "
+              f"min {rtts[0]:.1f}  max {rtts[-1]:.1f}")
+        latency = [round(mean, 1), round(median, 1), round(p95, 1)]
 
     if args.csv:
         is_new_file = not os.path.exists(args.csv)
@@ -173,8 +174,7 @@ def main():
                 writer.writerow(["transport", "loss_pct", "fps", "frames_sent", "replies",
                                  "reply_rate", "rtt_mean_ms", "rtt_median_ms", "rtt_p95_ms"])
             writer.writerow([args.transport, args.loss, args.fps, frames_sent, replies,
-                             round(replies / frames_sent, 3), round(mean, 1),
-                             round(median, 1), round(p95, 1)])
+                             round(replies / max(frames_sent, 1), 3)] + latency)
 
 
 if __name__ == "__main__":
